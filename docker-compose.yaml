@@ -1,0 +1,92 @@
+version: '3.8'
+
+services:
+  postgres:
+    image: postgres:15
+    container_name: beeline_postgres
+    environment:
+      POSTGRES_DB: beeline_db
+      POSTGRES_USER: beeline_user
+      POSTGRES_PASSWORD: beeline_password
+      POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
+    ports:
+      - "5433:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U beeline_user -d beeline_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  spark-app:
+    build: .
+    container_name: beeline_spark_app
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: beeline_db
+      POSTGRES_USER: beeline_user
+      POSTGRES_PASSWORD: beeline_password
+      POSTGRES_PORT: 5432
+    volumes:
+      - ./raw:/app/raw  # монтируем локальную папку raw в /app/raw в контейнере
+      - ./raw_to_postgres.py:/app/raw_to_postgres.py
+    command: ["python", "/app/raw_to_postgres.py"]
+    # Добавляем политику перезапуска на случай ошибок
+    #restart: on-failure
+
+  superset:
+    image: apache/superset:latest
+    # build:
+    #   context: .
+    #   dockerfile: Dockerfile.superset
+    environment:
+      SUPERSET_SECRET_KEY: 'your-secret-key-here-change-in-production'
+      SUPERSET_CONFIG_PATH: /app/pythonpath/superset_config.py
+      SUPERSET_ADMIN_USERNAME: 'admin'
+      SUPERSET_ADMIN_PASSWORD: 'admin'
+      SUPERSET_ADMIN_FIRST_NAME: 'Admin'
+      SUPERSET_ADMIN_LAST_NAME: 'User'
+      SUPERSET_ADMIN_EMAIL: 'admin@example.com'
+      PYTHONPATH: "/usr/local/lib/python3.10/site-packages:/app/pythonpath"
+    ports:
+      - "8088:8088"
+    volumes:
+      - ./superset_data:/app/superset_home
+      - ./superset_config.py:/app/pythonpath/superset_config.py
+    user: "root"
+    depends_on:
+      - postgres
+      - spark-app
+    command: >
+      bash -c "
+        set -e
+        apt-get update &&
+        apt-get install -y --no-install-recommends gcc libpq-dev python3-dev &&
+        pip install --no-cache-dir psycopg2-binary &&
+        
+        echo "=== Upgrading database ===" &&
+        superset db upgrade &&
+        
+        echo "=== Creating admin user ===" &&
+        superset fab create-admin \
+          --username "${SUPERSET_ADMIN_USERNAME}" \
+          --firstname "${SUPERSET_ADMIN_FIRST_NAME}" \
+          --lastname "${SUPERSET_ADMIN_LAST_NAME}" \
+          --email "${SUPERSET_ADMIN_EMAIL}" \
+          --password "${SUPERSET_ADMIN_PASSWORD}" \
+        || echo "Admin user already exists, continuing..." &&
+        
+        echo "=== Initializing Superset ===" &&
+        superset init &&
+        
+        echo "=== Starting Superset server ===" &&
+        exec superset run -p 8088 --with-threads --host 0.0.0.0
+      "
+
+volumes:
+  postgres_data:
